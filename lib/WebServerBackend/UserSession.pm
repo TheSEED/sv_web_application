@@ -74,6 +74,19 @@ sub create {
     }
   }
 
+  #
+  # SESS-4: enforce the session timeout. is_expired existed but was called from
+  # nowhere, so a row stayed valid forever -- a cookie recovered from a log, a
+  # shared machine or an old browser profile authenticated indefinitely.
+  #
+  # Expired rows are deleted on sight rather than merely ignored, so ordinary
+  # traffic reaps the table incrementally.
+  #
+  if ($session and $session->is_expired) {
+    $session->delete();
+    $session = undef;
+  }
+
   # nothing usable was presented -- mint an id of our own and persist that
   $session = $self->_create_with_new_id() unless $session;
 
@@ -86,7 +99,20 @@ sub create {
 					 -httponly => 1,
 					 -secure   => 1,
 					 -samesite => 'Lax' );
-  
+
+  #
+  # SESS-3, second half: on an explicit logout, tell the browser to drop the
+  # cookie altogether rather than handing it a fresh anonymous one. The row
+  # just minted above is then orphaned immediately and reaped by the timeout
+  # check, and the browser falls back to the cookieless TransientSession path
+  # -- which is also the cacheable one, newly worth having now that RAST sits
+  # behind Cloudflare.
+  #
+  # expire() has existed in this class since it was written and had no callers
+  # anywhere in the tree.
+  #
+  $self->expire() if $clear;
+
   # add cgi to object
   $self->{'_cgi'} = $cgi || CGI->new();
 
@@ -240,7 +266,25 @@ use of it, ie. the timestamp of the last Session entry or the creation date
 =cut
 
 sub age {
-  return gmtime() - $_[0]->_timestamp_as_epoch($_[0]->timestamp);
+  my ($self) = @_;
+
+  #
+  # This read gmtime() - epoch. In scalar context gmtime() is a *string*
+  # ("Mon Nov 30 21:47:57 2026"), which numifies to 0, so age() returned
+  # roughly -1.79e9 and is_expired was false for every session ever created:
+  # a row untouched since 2020 reported as fresh. The sibling class
+  # WebServerBackend::Session has always used time() here; this one did not.
+  #
+  my $epoch = $self->_timestamp_as_epoch($self->timestamp);
+
+  #
+  # An unparseable timestamp must not be treated as ancient -- that failure
+  # mode would log out every user at once. Report such a session as fresh and
+  # let it live.
+  #
+  return 0 unless defined $epoch;
+
+  return time() - $epoch;
 }
 
 
@@ -394,8 +438,25 @@ Converts a msql timestamp back to epoch seconds
 
 sub _timestamp_as_epoch {
   my ($self, $time) = @_;
-  $time =~ /^(\d+)-(\d+)-(\d+) (\d+)\:(\d+)\:(\d+)$/;
-  return timegm($6,$5,$4,$3,$2-1,$1);
+
+  #
+  # The match was unguarded: on a non-match $1..$6 keep whatever the last
+  # successful match in the enclosing dynamic scope left behind, and that
+  # garbage went straight into timegm. Return undef instead and let the
+  # caller decide -- age() treats undef as "fresh".
+  #
+  return undef unless defined $time
+      and $time =~ /^(\d+)-(\d+)-(\d+)[ T](\d+):(\d+):(\d+)$/;
+
+  #
+  # Matching the shape is not the same as being a real date. timegm croaks on
+  # out-of-range components, and MySQL's zero date '0000-00-00 00:00:00'
+  # matches the pattern above and resolves to month -1, day 0 -- which would
+  # take down create() for whoever held that row, on every request. Trap it.
+  #
+  my $epoch = eval { timegm($6,$5,$4,$3,$2-1,$1) };
+
+  return defined $epoch ? $epoch : undef;
 }
 
 
