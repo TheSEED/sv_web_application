@@ -45,31 +45,46 @@ sub create {
     die "Not called as an object method.";
   }
   
-  my $session_id = $self->init_session_id($clear);
-
-  # get session from database
-  my $session = $self->_master->UserSession->init({ 'session_id' => $session_id });
-  if ($session) {
-    $self = $session;
-  }
-
-  # or create a new one
-  else { 
-    my $session = $self->SUPER::create({ 'session_id' => $session_id,
-					 'timestamp'   => $self->_timestamp() });
-    if (ref $session) {
-      $self = $session;
-    }
-    else {
-      die "Failure creating a session in __PACKAGE__.";
+  #
+  # SESS-3: an explicit logout must destroy the session server-side, not merely
+  # hand the browser a different id. Both logout paths arrive here with $clear
+  # set -- WebApplication's 'logout=1' and WebPage::Logout -- and before this
+  # the old row survived with its user reference intact, so anyone already
+  # holding the old cookie value stayed authenticated indefinitely.
+  #
+  if ($clear) {
+    my $old_id = $self->_presented_session_id($cgi);
+    if (defined $old_id) {
+      my $old = $self->_master->UserSession->init({ 'session_id' => $old_id });
+      $old->delete() if $old;
     }
   }
+
+  #
+  # SESS-2: a session id presented by a client is a claim, never a credential.
+  # It is looked up, but a miss is NOT adopted. Creating a row for an unknown
+  # id let a caller choose their own session identifier (the fixation
+  # primitive) and let any cookie-sending crawler INSERT without bound.
+  #
+  my $session;
+  unless ($clear) {
+    my $presented = $self->_presented_session_id($cgi);
+    if (defined $presented) {
+      $session = $self->_master->UserSession->init({ 'session_id' => $presented });
+    }
+  }
+
+  # nothing usable was presented -- mint an id of our own and persist that
+  $session = $self->_create_with_new_id() unless $session;
+
+  $self = $session;
 
   # create a cookie
   $self->{'_cookie'} = CGI::Cookie->new( -name    => 'WebSession',
-					 -value   => $session_id,
+					 -value   => $self->session_id,
 					 -expires => SESSION_TIMEOUT,
 					 -httponly => 1,
+					 -secure   => 1,
 					 -samesite => 'Lax' );
   
   # add cgi to object
@@ -77,6 +92,105 @@ sub create {
 
   return $self;
 
+}
+
+
+=pod
+
+=item * B<_presented_session_id> ()
+
+The session id the client supplied in its WebSession cookie, or undef when
+there is none or it is not in the canonical form this class issues (32 hex
+characters). Rejecting malformed values here keeps junk out of both the lookup
+and the session table.
+
+Takes the request's existing CGI object where the caller has one. Instantiating
+a second CGI object mid-request is a well-known way to consume STDIN out from
+under a POST, and the old code did it on every request for want of passing the
+one it already had.
+
+=cut
+
+sub _presented_session_id {
+    my ($self, $cgi) = @_;
+
+    $cgi ||= CGI->new();
+
+    my $cookie = $cgi->cookie('WebSession');
+    return undef unless defined $cookie and $cookie =~ /^[0-9a-f]{32}$/;
+    return $cookie;
+}
+
+
+=pod
+
+=item * B<_mint_session_id> ()
+
+Generate a session id. Centralised so there is one place to repair the weak
+construction below: it is an md5 over the proxy's address (a constant, now
+that everything arrives via Cloudflare and elm) and Perl's non-cryptographic
+rand. Tracked separately as SESS-8.
+
+=cut
+
+sub _mint_session_id {
+
+    # get 'random' data. Read straight from %ENV rather than instantiating a
+    # CGI object: this is now reached from the login path, and CGI->new on a
+    # POST can consume STDIN. CGI::remote_host is exactly this expression.
+    my $host = $ENV{'REMOTE_HOST'} || $ENV{'REMOTE_ADDR'} || 'localhost';
+    my $rand = int(int(time)*rand(100));
+
+    # hide it behind a md5 sum (32 char hex)
+    my $md5 = Digest::MD5->new;
+    $md5->add($host, $rand);
+
+    return $md5->hexdigest;
+}
+
+
+=pod
+
+=item * B<_mint_unused_session_id> ()
+
+A freshly minted id that no row currently holds. The retry matters more than it
+should while ids come from a 48-bit LCG rather than a CSPRNG (SESS-8), because
+session_id carries a unique index and a collision would otherwise surface as a
+hard failure in the middle of a request.
+
+=cut
+
+sub _mint_unused_session_id {
+    my ($self) = @_;
+
+    foreach my $attempt (1 .. 5) {
+	my $id = $self->_mint_session_id();
+	return $id unless $self->_master->UserSession->init({ 'session_id' => $id });
+    }
+
+    die "Could not generate an unused session id in " . __PACKAGE__ . ".";
+}
+
+
+=pod
+
+=item * B<_create_with_new_id> ()
+
+Persist a new session row under an id of our own choosing.
+
+=cut
+
+sub _create_with_new_id {
+    my ($self) = @_;
+
+    my $session = $self->SUPER::create({ 'session_id' => $self->_mint_unused_session_id(),
+					 'timestamp'  => $self->_timestamp() });
+
+    unless (ref $session) {
+	die "Failure creating a session in " . __PACKAGE__ . ".";
+    }
+
+    return $session;
 }
 
 
@@ -109,6 +223,7 @@ sub expire {
 					 -value   => '',
 					 -expires => '-1d',
 					 -httponly => 1,
+					 -secure   => 1,
 					 -samesite => 'Lax' );
   
 }
@@ -154,40 +269,18 @@ retrieve the session id from there, else it creates a unique id.
 sub init_session_id {
     my ($self, $clear) = @_;
 
-    my $cgi = CGI->new();
-
-    my $session_id = undef;
-
-    # read existing cookie
-    my $cookie = $cgi->cookie('WebSession');
-    if ($cookie && ! $clear) {
-      $session_id = $cookie;
+    #
+    # Retained for compatibility -- create() no longer routes through this.
+    # Note this can return a client-supplied id, so a caller must not persist
+    # the result without first confirming a row already exists for it. See
+    # _presented_session_id and SESS-2.
+    #
+    unless ($clear) {
+	my $presented = $self->_presented_session_id();
+	return $presented if defined $presented;
     }
 
-    # or create new one
-    else { 
-      
-      # get 'random' data
-      my $host= $cgi->remote_host();
-      my $rand = int(int(time)*rand(100));
-      
-      # hide it behind a md5 sum (32 char hex)
-      my $md5 = Digest::MD5->new;
-      $md5->add($host, $rand);
-      my $id = $md5->hexdigest;
-      
-      $session_id = $id;	
-      
-    }
-
-    # return session id or die
-    if (defined $session_id) {
-      return $session_id;
-    }
-    else {
-      die "Could not generate a session id."
-    }
-
+    return $self->_mint_session_id();
 }
 
 
@@ -332,19 +425,30 @@ sub user {
 
   # check if the user is set to a new user
   if ($user) {
-    my $old_sessions = $self->_master->UserSession->get_objects( { user => $user } );
 
-    # if there are old sessions, copy the old session id and delete the old session
-    if (scalar(@$old_sessions) && ($old_sessions->[0]->session_id ne $self->session_id)) {
-      my $sid = $old_sessions->[0]->session_id();
-      $old_sessions->[0]->delete();
-      $self->session_id($sid);
-      $self->{'_cookie'} = CGI::Cookie->new( -name    => 'WebSession',
-					     -value   => $sid,
-					     -expires => SESSION_TIMEOUT,
-					     -httponly => 1,
-					     -samesite => 'Lax' );
+    #
+    # SESS-2: rotate the session id on authentication.
+    #
+    # This previously adopted the *old* session's id, so the identifier a user
+    # ended up authenticated under could be one chosen by somebody else before
+    # they ever logged in. Minting a fresh id closes that. Every other session
+    # for this user is still discarded, preserving the original
+    # one-session-per-user behaviour.
+    #
+    my $old_sessions = $self->_master->UserSession->get_objects( { user => $user } );
+    foreach my $old (@$old_sessions) {
+      next if $old->session_id eq $self->session_id;
+      $old->delete();
     }
+
+    my $sid = $self->_mint_unused_session_id();
+    $self->session_id($sid);
+    $self->{'_cookie'} = CGI::Cookie->new( -name    => 'WebSession',
+					   -value   => $sid,
+					   -expires => SESSION_TIMEOUT,
+					   -httponly => 1,
+					   -secure   => 1,
+					   -samesite => 'Lax' );
 
     # set the user through the parent class method
     $self->SUPER::user($user);

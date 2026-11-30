@@ -72,6 +72,7 @@ sub create {
 					 -value   => $session_id,
 					 -expires => SESSION_TIMEOUT,
 					 -httponly => 1,
+					 -secure   => 1,
 					 -samesite => 'Lax' );
   
   # add cgi to object
@@ -111,6 +112,7 @@ sub expire {
 					 -value   => '',
 					 -expires => '-1d',
 					 -httponly => 1,
+					 -secure   => 1,
 					 -samesite => 'Lax' );
 
 }
