@@ -70,7 +70,9 @@ sub create {
   # create a cookie
   $self->{'_cookie'} = CGI::Cookie->new( -name    => 'WebSession',
 					 -value   => $session_id,
-					 -expires => SESSION_TIMEOUT );
+					 -expires => SESSION_TIMEOUT,
+					 -httponly => 1,
+					 -samesite => 'Lax' );
   
   # add cgi to object
   $self->{'_cgi'} = $cgi || CGI->new();
@@ -107,7 +109,9 @@ sub expire {
   # create new cookie in the past
   $self->{'_cookie'} = CGI::Cookie->new( -name    => 'WebSession',
 					 -value   => '',
-					 -expires => '-1d' );
+					 -expires => '-1d',
+					 -httponly => 1,
+					 -samesite => 'Lax' );
 
 }
 
